@@ -14,7 +14,7 @@ function session(socket){const s=auth.get(socket.id),room=rooms.get(s?.code);ret
 function broadcast(room){
  io.to(room.code).emit('lobby',{code:room.code,test:room.test,mode:room.mode,phase:room.phase,host:room.host,round:room.round,teams:Object.entries(room.games).map(([id,g])=>({id:Number(id),phase:g.phase,round:g.round,turn:g.turn})),teamCount:room.teamCount,players:room.players.map(p=>({id:p.id,name:p.name,team:p.team,connected:p.connected,score:room.scores[p.id]||0}))});
  for(const p of room.players){if(!p.socket)continue;const g=room.games[p.team];
- io.to(p.socket).emit('state',{phase:g?.phase||room.phase,mode:room.mode,round:g?.round||0,deadline:g?.deadline||0,revealed:g?.phase==='reveal'?g.selected:{},turn:g?.turn||0,team:p.team,players:room.players.filter(x=>x.team===p.team).map(x=>({id:x.id,name:x.name,score:room.scores[x.id]||0})),rows:g?.rows||[],hand:g?.hands[p.id]||[],submitted:!!g?.selected[p.id],ready:g?Object.keys(g.selected):[],event:g?.event||null,choice:g?.choice?.pid===p.id});
+ io.to(p.socket).emit('state',{phase:g?.phase||room.phase,mode:room.mode,round:g?.round||0,deadline:g?.deadline||0,revealed:g?.phase==='reveal'?g.selected:{},turn:g?.turn||0,team:p.team,players:room.players.filter(x=>x.team===p.team).map(x=>({id:x.id,name:x.name,score:room.scores[x.id]||0})),rows:g?.rows||[],hand:g?.hands[p.id]||[],submitted:!!g?.selected[p.id],ready:g?Object.keys(g.selected):[],event:g?.event||null,choicePid:g?.choice?.pid||null,choice:g?.choice?.pid===p.id});
  }
 }
 function makeTeams(room){const ps=shuffle(room.players.filter(p=>p.id!==room.host));room.teamCount=Math.ceil(ps.length/5);ps.forEach((p,i)=>p.team=i%room.teamCount)}
