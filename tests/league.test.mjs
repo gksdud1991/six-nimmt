@@ -97,3 +97,32 @@ test('client renders mode selection, new groups, stage controls and waiting resu
  v.set(L,{pid:'s'},null);assert.match(v.leagueWaiting(),/직전 경기: 1팀 · 2등/);assert.match(v.leagueWaiting(),/교사가 다음 경기를 시작할 때까지/);
  v.set({...L,phase:'choose'},{pid:'s'},{team:0,standings:[{id:'s',rank:1,name:'학생',score:0,tied:true}],players:[]});assert.match(v.teamResults(),/다른 팀의 경기 종료/);assert.match(v.teamResults(),/동점은/);
 });
+test('QR room links show only the student form, bind join, and do not resume unrelated sessions',()=>{
+ const html=fs.readFileSync(new URL('../public/index.html',import.meta.url),'utf8');
+ const source=html.split('<script>')[1].split('</script>')[0].replace(/^\s*\(\(\)=>\{try\{\s*/,'').split('render();const status=')[0];
+ function view(search){
+   let markup='',elements={};
+   const root={querySelector:()=>null,set innerHTML(value){markup=value;elements=Object.fromEntries([...value.matchAll(/id="([^"]+)"/g)].map(m=>[m[1],{}]))},get innerHTML(){return markup}};
+   const context={location:{origin:'https://example.test',search},URLSearchParams,document:{getElementById:id=>id==='app'?root:elements[id]||null,querySelectorAll:()=>[],addEventListener(){},body:{querySelector:()=>null}},Audio:class{},setInterval(){},console};
+   vm.runInNewContext(source+'\nglobalThis.views={render,canResume,setSocket:s=>{socket=s}};',context);
+   context.views.render();
+   return {root,elements,views:context.views};
+ }
+ const qr=view('?room=123456');
+ assert.match(qr.root.innerHTML,/학생 · 게임 참여하기/);
+ assert.match(qr.root.innerHTML,/value="123456"/);
+ assert.doesNotMatch(qr.root.innerHTML,/교사 · 새 게임 만들기|id="create"|id="testCreate"|id="teacherPin"/);
+ assert.equal(typeof qr.elements.join.onclick,'function');
+ assert.equal(qr.views.canResume({code:'654321',role:'student'}),false);
+ assert.equal(qr.views.canResume({code:'123456',role:'teacher'}),false);
+ assert.equal(qr.views.canResume({code:'123456',role:'student'}),true);
+ let sent;
+ qr.elements.code.value='123456';qr.elements.name.value='테스트';
+ qr.views.setSocket({emit:(event,payload)=>{sent={event,payload}}});
+ qr.elements.join.onclick();assert.equal(sent.event,'join');assert.equal(sent.payload.code,'123456');assert.equal(sent.payload.name,'테스트');
+ const normal=view('');
+ assert.match(normal.root.innerHTML,/교사 · 새 게임 만들기/);
+ assert.equal(typeof normal.elements.create.onclick,'function');
+ assert.equal(typeof normal.elements.testCreate.onclick,'function');
+ assert.equal(typeof normal.elements.join.onclick,'function');
+});
