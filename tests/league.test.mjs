@@ -1,0 +1,99 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+import {randomInt,randomUUID} from 'node:crypto';
+import {initialTeamCount,standings,nextLeagueGroups} from '../league.js';
+
+function harness(){
+ let onConnection;
+ const emissions=[];
+ const io={on:(event,fn)=>{if(event==='connection')onConnection=fn},to:target=>({emit:(event,data)=>emissions.push({target,event,data})}),in:()=>({socketsLeave(){}})};
+ const express=Object.assign(()=>({use(){},get(){}}),{static(){}});
+ const source=fs.readFileSync(new URL('../server.js',import.meta.url),'utf8').replace(/^import .*;\n/gm,'');
+ const context={express,http:{createServer:()=>({listen(){}})},Server:function(){return io},randomInt,randomUUID,initialTeamCount,standings,nextLeagueGroups,process:{env:{TEACHER_PIN:'test-pin'}},setTimeout:()=>1,clearTimeout(){},console};
+ vm.runInNewContext(source+'\nglobalThis.testApi={rooms,finishTeam};',context);
+ const connect=()=>{const handlers={},errors=[],socket={id:randomUUID(),join(){},leave(){},on:(e,f)=>handlers[e]=f,emit:(e,d)=>errors.push({e,d})};onConnection(socket);return {send:(e,...a)=>handlers[e](...a),socket,errors}};
+ const create=(n,opts={})=>{
+   const host=connect();let result;
+   host.send('create',{pin:'test-pin',format:'league',...opts},r=>result=r);
+   assert.equal(result.ok,true);
+   const room=context.testApi.rooms.get(result.code),students=[];
+   for(let i=0;i<n;i++){let joined;const s=connect();s.send('join',{code:result.code,name:'학생'+i},r=>joined=r);assert.equal(joined.ok,true);students.push({s,...joined})}
+   return {host,room,students};
+ };
+ return {create,finishTeam:context.testApi.finishTeam,connect,emissions};
+}
+function countGroups(room){return Array.from({length:room.teamCount},(_,i)=>room.players.filter(p=>p.team===i).length)}
+function complete(h,room){
+ const games=Object.values(room.games),priorStage=room.stage;
+ const expected=new Map();
+ for(let i=0;i<games.length;i++){
+   const g=games[i],ps=room.players.filter(p=>p.team===g.team);
+   ps.forEach((p,j)=>room.scores[p.id]=j);
+   if(room.format==='league')ps.forEach((p,j)=>expected.set(p.id,priorStage===1?(j<2?'upper':'lower'):room.teamMeta[p.team].tier==='upper'?(j<2?'gold':'silver'):(j<2?'silver':'bronze')));
+   h.finishTeam(room,g);
+   if(i<games.length-1){assert.equal(room.stage,priorStage);assert.notEqual(room.phase,'intermission')}
+ }
+ if(room.format==='league'&&priorStage<3)for(const p of room.players.filter(p=>p.id!==room.host))assert.equal(room.teamMeta[p.team].tier,expected.get(p.id));
+}
+test('15–30 students: complete three stages without losing or duplicating any student',()=>{
+ for(let n=15;n<=30;n++){
+   const h=harness(),{host,room,students}=h.create(n);
+   host.send('teams',{auto:true});host.send('start');
+   assert.equal(room.phase,'choose');assert.equal(room.teamCount,Math.ceil(n/5));
+   for(let stage=1;stage<=3;stage++){
+     assert.equal(room.stage,stage);
+     const counts=countGroups(room);
+     assert.equal(counts.reduce((a,b)=>a+b,0),n);
+     assert.ok(counts.every(c=>c>=4&&c<=7||(n===15&&stage===3&&c===2)),JSON.stringify({n,stage,counts}));
+     assert.equal(Object.values(room.games).length,room.teamCount);
+     assert.equal(new Set(Object.values(room.games).flatMap(g=>Object.keys(g.hands))).size,n);
+     complete(h,room);
+     if(stage<3){
+       assert.equal(room.phase,'intermission');assert.equal(Object.keys(room.games).length,0);
+       // Joining and leaving are blocked between stages, but session tokens still work.
+       let left;students[0].s.send('leaveLobby',r=>left=r);assert.equal(left.ok,false);
+       const reconnect=h.connect();let resumed;reconnect.send('resume',students[0],r=>resumed=r);assert.equal(resumed.ok,true);
+       host.send('start');assert.equal(room.phase,'choose');assert.ok(Object.values(room.scores).every(x=>x===0));
+     }else assert.equal(room.phase,'done');
+   }
+   host.send('restart',{remix:false});assert.equal(room.stage,1);assert.equal(room.phase,'lobby');assert.ok(room.players.every(p=>p.team===-1));
+ }
+});
+test('19 students produce exactly the requested group sizes and the two promotion groups',()=>{
+ const h=harness(),{host,room}=h.create(19);host.send('start');
+ assert.deepEqual(countGroups(room).sort((a,b)=>a-b),[4,5,5,5]);
+ complete(h,room);assert.deepEqual(countGroups(room).sort((a,b)=>a-b),[4,4,5,6]);assert.deepEqual([...room.teamMeta.map(t=>t.tier)],['upper','upper','lower','lower']);
+ host.send('start');complete(h,room);
+ assert.deepEqual(countGroups(room).sort((a,b)=>a-b),[4,4,4,7]);assert.deepEqual([...room.teamMeta.map(t=>t.tier)],['gold','silver','silver','bronze']);
+ host.send('start');complete(h,room);assert.equal(room.phase,'done');
+});
+test('normal mode stays single-stage and 2-player test format stays normal',()=>{
+ let h=harness(),{host,room}=h.create(19,{format:'normal'});host.send('start');assert.equal(room.phase,'choose');complete(h,room);assert.equal(room.phase,'done');assert.equal(room.stage,1);
+ h=harness();({host,room}=h.create(1,{test:true}));assert.equal(room.format,'normal');host.send('start');assert.equal(room.phase,'choose');assert.equal(Object.keys(room.games[0].hands).length,2);
+});
+test('exactly two advance even if everyone ties; results retain score and tie status',()=>{
+ const ps=Array.from({length:5},(_,i)=>({id:String(i),name:String(i),team:0}));
+ const result=standings(ps,{});
+ assert.equal(result.filter(p=>p.rank<=2).length,2);
+ assert.equal(new Set(result.map(p=>p.id)).size,5);
+ assert.ok(result.every(p=>p.tied&&p.score===0));
+});
+test('stopping an intermission clears league state and restarts from qualifiers',()=>{
+ const h=harness(),{host,room}=h.create(19);host.send('start');complete(h,room);assert.equal(room.phase,'intermission');
+ let stopped;host.send('stopGame',r=>stopped=r);assert.equal(stopped.ok,true);assert.equal(room.phase,'lobby');assert.equal(room.stage,1);assert.equal(room.teamCount,0);assert.equal(room.previous.length,0);host.send('start');assert.deepEqual(countGroups(room).sort((a,b)=>a-b),[4,5,5,5]);
+});
+test('client renders mode selection, new groups, stage controls and waiting results',()=>{
+ const html=fs.readFileSync(new URL('../public/index.html',import.meta.url),'utf8');
+ const script=html.split('<script>')[1].split('</script>')[0].replace(/^\s*\(\(\)=>\{try\{\s*/,'');
+ const source=script.split('let personalLobby=false;')[0];
+ const context={document:{getElementById:()=>({})},location:{origin:'https://example.test',search:''},URLSearchParams,encodeURIComponent};
+ vm.runInNewContext(source+'\nglobalThis.views={enter,hostLobby,leagueHost,leagueWaiting,teamResults,set:(l,u,g)=>{lobby=l;user=u;game=g}};',context);
+ const v=context.views,L={format:'league',stage:2,phase:'intermission',code:'123456',host:'h',mode:'66',test:false,teamCount:1,leaguePlanCount:4,teamMeta:[{tier:'upper',label:'상위 리그 1팀'}],teams:[],players:[{id:'h',name:'교사',team:-1,connected:true},{id:'s',name:'학생',team:0,connected:true,score:0}],previous:[{label:'1팀',standings:[{id:'s',rank:2,score:4,tied:false}]}]};
+ assert.match(v.enter(),/리그 모드/);
+ v.set({...L,phase:'lobby',stage:1},{pid:'h'},null);assert.match(v.hostLobby(),/경기 모드/);
+ v.set(L,{pid:'h'},null);assert.match(v.leagueHost(),/2차 경기 시작/);assert.match(v.leagueHost(),/상위 리그 1팀/);
+ v.set(L,{pid:'s'},null);assert.match(v.leagueWaiting(),/직전 경기: 1팀 · 2등/);assert.match(v.leagueWaiting(),/교사가 다음 경기를 시작할 때까지/);
+ v.set({...L,phase:'choose'},{pid:'s'},{team:0,standings:[{id:'s',rank:1,name:'학생',score:0,tied:true}],players:[]});assert.match(v.teamResults(),/다른 팀의 경기 종료/);assert.match(v.teamResults(),/동점은/);
+});
