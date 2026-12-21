@@ -4,7 +4,11 @@ import { Server } from 'socket.io';
 import { randomInt, randomUUID } from 'node:crypto';
 import { initialTeamCount, standings, nextLeagueGroups } from './league.js';
 const app=express(),httpServer=http.createServer(app),io=new Server(httpServer);
-app.use(express.static('public',{setHeaders(res){res.setHeader('Cache-Control','no-store')}}));
+// Media is identical across screen redraws. Keep it in browser cache for a day;
+// entry HTML must still load fresh so game updates are picked up immediately.
+app.use(express.static('public',{setHeaders(res,path){
+ res.setHeader('Cache-Control',/\.(webp|mp3)$/i.test(path)?'public, max-age=86400':'no-store');
+}}));
 app.get('/healthz',(_,res)=>res.json({ok:true}));
 const rooms=new Map(),auth=new Map();
 const score=n=>n===55?7:n%11===0?5:n%10===0?3:n%5===0?2:1;
@@ -14,10 +18,34 @@ function newCode(){let c;do{c=String(randomInt(100000,1000000))}while(rooms.has(
 function session(socket){const s=auth.get(socket.id),room=rooms.get(s?.code);return room?{room,pid:s.pid}:null}
 const league=r=>r.format==='league';
 function teamLabel(r,t){return r.teamMeta?.[t]?.label||((t+1)+'팀')}
+// Keep the latest payload per player and connection. Always send a complete
+// snapshot when reconnecting; skip only identical snapshots, never game events.
+const sentSnapshots=new WeakMap();
+function sendChanged(p,event,payload){
+ if(!p.socket)return;
+ let sent=sentSnapshots.get(p);
+ if(!sent||sent.socket!==p.socket){sent={socket:p.socket};sentSnapshots.set(p,sent)}
+ const serialized=JSON.stringify(payload);
+ if(sent[event]===serialized)return;
+ io.to(p.socket).emit(event,payload);
+ sent[event]=serialized;
+}
 function broadcast(room){
- io.to(room.code).emit('lobby',{code:room.code,test:room.test,mode:room.mode,format:room.format,stage:room.stage,phase:room.phase,host:room.host,round:room.round,teamMeta:room.teamMeta,previous:room.previous,leaguePlanCount:initialTeamCount(room.players.length-1),teams:Object.entries(room.games).map(([id,g])=>({id:Number(id),phase:g.phase,round:g.round,turn:g.turn,standings:g.standings||[]})),teamCount:room.teamCount,players:room.players.map(p=>({id:p.id,name:p.name,team:p.team,connected:p.connected,score:room.scores[p.id]||0}))});
- for(const p of room.players){if(!p.socket)continue;const g=room.games[p.team];
- io.to(p.socket).emit('state',{phase:g?.phase||room.phase,mode:room.mode,format:room.format,stage:room.stage,teamLabel:teamLabel(room,p.team),standings:g?.standings||[],previous:room.previous?.flatMap(t=>t.standings).find(x=>x.id===p.id)||null,round:g?.round||0,deadline:g?.deadline||0,revealed:g?.phase==='reveal'?g.selected:{},turn:g?.turn||0,team:p.team,players:room.players.filter(x=>x.team===p.team).map(x=>({id:x.id,name:x.name,score:room.scores[x.id]||0})),rows:g?.rows||[],hand:g?.hands[p.id]||[],submitted:!!g?.selected[p.id],ready:g?Object.keys(g.selected):[],event:g?.event||null,choicePid:g?.choice?.pid||null,choice:g?.choice?.pid===p.id});
+ const players=room.players.map(p=>({id:p.id,name:p.name,team:p.team,connected:p.connected,score:room.scores[p.id]||0}));
+ const teams=Object.entries(room.games).map(([id,g])=>({id:Number(id),phase:g.phase,round:g.round,turn:g.turn,standings:g.standings||[]}));
+ const fullLobby={code:room.code,test:room.test,mode:room.mode,format:room.format,stage:room.stage,phase:room.phase,host:room.host,round:room.round,teamMeta:room.teamMeta,previous:room.previous,leaguePlanCount:initialTeamCount(room.players.length-1),teams,teamCount:room.teamCount,players};
+ const teamMembers=new Map();
+ for(const p of players){if(!teamMembers.has(p.team))teamMembers.set(p.team,[]);teamMembers.get(p.team).push(p)}
+ for(const p of room.players){
+  if(!p.socket)continue;
+  const g=room.games[p.team];
+  // The teacher sees the entire class. Students only see their assigned team
+  // (and their previous league result), as required by their current UI.
+  const myPlayers=teamMembers.get(p.team)||[];
+  const previous=room.previous.filter(t=>t.standings.some(x=>x.id===p.id));
+  const lobby=p.id===room.host?fullLobby:{...fullLobby,players:p.team<0?myPlayers.filter(x=>x.id===p.id):myPlayers,teams:teams.filter(t=>t.id===p.team),previous};
+  sendChanged(p,'lobby',lobby);
+  sendChanged(p,'state',{phase:g?.phase||room.phase,mode:room.mode,format:room.format,stage:room.stage,teamLabel:teamLabel(room,p.team),standings:g?.standings||[],previous:room.previous?.flatMap(t=>t.standings).find(x=>x.id===p.id)||null,round:g?.round||0,deadline:g?.deadline||0,revealed:g?.phase==='reveal'?g.selected:{},turn:g?.turn||0,team:p.team,players:(p.team<0?[{id:p.id,name:p.name,score:room.scores[p.id]||0}]:myPlayers.map(({id,name,score})=>({id,name,score}))),rows:g?.rows||[],hand:g?.hands[p.id]||[],submitted:!!g?.selected[p.id],ready:g?Object.keys(g.selected):[],event:g?.event||null,choicePid:g?.choice?.pid||null,choice:g?.choice?.pid===p.id});
  }
 }
 function makeTeams(room){const ps=shuffle(room.players.filter(p=>p.id!==room.host));room.teamCount=initialTeamCount(ps.length);ps.forEach((p,i)=>p.team=i%room.teamCount);room.teamMeta=Array.from({length:room.teamCount},(_,i)=>({tier:'qualifier',label:(i+1)+'팀'}))}
@@ -47,7 +75,7 @@ if(!active(r,g))return;g.selected={};g.event=null;g.turn++;if(g.turn>10){g.phase
 io.on('connection',socket=>{
  socket.on('create',(opts={},ack)=>{const pin=process.env.TEACHER_PIN;if(!pin||typeof opts.pin!=='string'||opts.pin!==pin)return ack?.({ok:false,error:'교사 암호가 올바르지 않습니다.'});const code=newCode(),token=randomUUID(),id=randomUUID(),p={id,name:'교사',team:-1,socket:socket.id,connected:true,token},room={code,host:id,players:[p],teamCount:0,test:opts.test===true,mode:opts.mode==='66'?'66':'rounds',format:!opts.test&&opts.format==='league'?'league':'normal',stage:1,teamMeta:[],previous:[],round:0,phase:'lobby',scores:{},games:{}};rooms.set(code,room);auth.set(socket.id,{code,pid:id});socket.join(code);ack?.({ok:true,code,pid:id,token});broadcast(room)});
  socket.on('join',(opts={},ack)=>{const room=rooms.get(String(opts.code||'')),name=String(opts.name||'').trim().slice(0,14);if(!room||room.phase!=='lobby')return ack?.({ok:false,error:'입장할 수 없는 방입니다.'});if(room.test&&room.players.length>=2)return ack?.({ok:false,error:'2인 테스트 방이 가득 찼습니다.'});if(!name||room.players.some(p=>p.name===name)||room.players.length>=31)return ack?.({ok:false,error:'이름이 중복되었거나 인원이 초과되었습니다.'});const id=randomUUID(),token=randomUUID();room.players.push({id,token,name,team:-1,socket:socket.id,connected:true});auth.set(socket.id,{code:room.code,pid:id});socket.join(room.code);ack?.({ok:true,code:room.code,pid:id,token});broadcast(room)});
- socket.on('resume',(data={},ack)=>{const room=rooms.get(data.code),p=room?.players.find(x=>x.id===data.pid);if(!p||p.token!==data.token)return ack?.({ok:false});p.socket=socket.id;p.connected=true;auth.set(socket.id,{code:room.code,pid:p.id});socket.join(room.code);ack?.({ok:true});broadcast(room)});
+ socket.on('resume',(data={},ack)=>{const room=rooms.get(data.code),p=room?.players.find(x=>x.id===data.pid);if(!p||p.token!==data.token)return ack?.({ok:false});p.socket=socket.id;p.connected=true;sentSnapshots.delete(p);auth.set(socket.id,{code:room.code,pid:p.id});socket.join(room.code);ack?.({ok:true});broadcast(room)});
  socket.on('leaveLobby',(ack)=>{const s=session(socket);if(!s)return ack?.({ok:false,error:'방을 찾을 수 없습니다.'});const member=s.room.players.find(p=>p.id===s.pid);if(league(s.room)&&!['lobby','done'].includes(s.room.phase))return ack?.({ok:false,error:'리그가 끝날 때까지 방을 나갈 수 없습니다. 재접속은 가능합니다.'});if(s.room.phase!=='lobby'&&(s.pid===s.room.host||s.room.games[member?.team]?.phase!=='done'))return ack?.({ok:false,error:'진행 중인 팀에서는 나갈 수 없습니다.'});const r=s.room;if(s.pid===r.host){io.to(r.code).emit('roomClosed');for(const p of r.players){if(p.socket)auth.delete(p.socket)}io.in(r.code).socketsLeave(r.code);rooms.delete(r.code)}else{r.players=r.players.filter(p=>p.id!==s.pid);auth.delete(socket.id);socket.leave(r.code);broadcast(r)}ack?.({ok:true})});
  socket.on('format',v=>{const s=session(socket);if(!s||s.pid!==s.room.host||s.room.phase!=='lobby'||s.room.test)return;const r=s.room;r.format=v==='league'?'league':'normal';r.teamCount=0;r.players.forEach(p=>p.team=-1);resetLeague(r);broadcast(r)});
  socket.on('mode',v=>{const s=session(socket);if(!s||s.pid!==s.room.host||s.room.phase!=='lobby')return;s.room.mode=v==='66'?'66':'rounds';broadcast(s.room)});

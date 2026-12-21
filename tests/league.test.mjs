@@ -6,10 +6,10 @@ import {randomInt,randomUUID} from 'node:crypto';
 import {initialTeamCount,standings,nextLeagueGroups} from '../league.js';
 
 function harness(){
- let onConnection;
+ let onConnection,staticOptions;
  const emissions=[];
  const io={on:(event,fn)=>{if(event==='connection')onConnection=fn},to:target=>({emit:(event,data)=>emissions.push({target,event,data})}),in:()=>({socketsLeave(){}})};
- const express=Object.assign(()=>({use(){},get(){}}),{static(){}});
+ const express=Object.assign(()=>({use(){},get(){}}),{static(_dir,options){staticOptions=options}});
  const source=fs.readFileSync(new URL('../server.js',import.meta.url),'utf8').replace(/^import .*;\n/gm,'');
  const context={express,http:{createServer:()=>({listen(){}})},Server:function(){return io},randomInt,randomUUID,initialTeamCount,standings,nextLeagueGroups,process:{env:{TEACHER_PIN:'test-pin'}},setTimeout:()=>1,clearTimeout(){},console};
  vm.runInNewContext(source+'\nglobalThis.testApi={rooms,finishTeam};',context);
@@ -22,7 +22,7 @@ function harness(){
    for(let i=0;i<n;i++){let joined;const s=connect();s.send('join',{code:result.code,name:'학생'+i},r=>joined=r);assert.equal(joined.ok,true);students.push({s,...joined})}
    return {host,room,students};
  };
- return {create,finishTeam:context.testApi.finishTeam,connect,emissions};
+ return {create,finishTeam:context.testApi.finishTeam,connect,emissions,cacheControl:path=>{let value;staticOptions.setHeaders({setHeader:(header,v)=>{if(header==="Cache-Control")value=v}},path);return value}};
 }
 function countGroups(room){return Array.from({length:room.teamCount},(_,i)=>room.players.filter(p=>p.team===i).length)}
 function complete(h,room){
@@ -125,4 +125,63 @@ test('QR room links show only the student form, bind join, and do not resume unr
  assert.equal(typeof normal.elements.create.onclick,'function');
  assert.equal(typeof normal.elements.testCreate.onclick,'function');
  assert.equal(typeof normal.elements.join.onclick,'function');
+});
+
+test('bandwidth: only changed team gets game updates; teacher keeps full class visibility',()=>{
+ const h=harness(),{host,room,students}=h.create(20);host.send('start');
+ const target=room.players.find(p=>p.id===students[0].pid);
+ const ownIds=room.players.filter(p=>p.team===target.team).map(p=>p.id).sort();
+ const other=room.players.find(p=>p.team>=0&&p.team!==target.team);
+ const last=(socket,event)=>h.emissions.findLast(e=>e.target===socket&&e.event===event)?.data;
+ assert.equal(last(host.socket.id,'lobby').players.length,21);
+ assert.deepEqual(last(target.socket,'lobby').players.map(p=>p.id).sort(),ownIds);
+ assert.ok(last(target.socket,'state').hand.length===10);
+ const originalOther=last(other.socket,'state');
+ h.emissions.length=0;
+ students[0].s.send('submit',room.games[target.team].hands[target.id][0]);
+ assert.equal(h.emissions.filter(e=>e.target===other.socket).length,0);
+ assert.equal(h.emissions.length,ownIds.length);
+ assert.ok(h.emissions.every(e=>e.event==='state'));
+ assert.ok(last(target.socket,'state').submitted);
+ assert.ok(last(target.socket,'state').ready.includes(target.id));
+ // A reconnect gets both complete snapshots, including private hand.
+ h.emissions.length=0;
+ const resumed=h.connect();let ack;
+ resumed.send('resume',students[0],r=>ack=r);
+ assert.equal(ack.ok,true);
+ assert.deepEqual(h.emissions.filter(e=>e.target===resumed.socket.id).map(e=>e.event),['lobby','state']);
+ assert.ok(last(resumed.socket.id,'state').submitted);
+ assert.deepEqual(last(resumed.socket.id,'state').hand,room.games[target.team].hands[target.id]);
+ assert.ok(originalOther.hand.length===10);
+ // Host and student both see the intermission and the student's own previous rank.
+ complete(h,room);
+ const studentLobby=last(resumed.socket.id,'lobby');
+ assert.equal(studentLobby.phase,'intermission');
+ assert.equal(studentLobby.stage,2);
+ assert.ok(studentLobby.previous.some(t=>t.standings.some(p=>p.id===target.id)));
+ assert.equal(last(host.socket.id,'lobby').previous.length,4);
+ assert.ok(studentLobby.players.every(p=>p.team===target.team));
+ host.send('start');
+ assert.equal(last(resumed.socket.id,'state').hand.length,10);
+ host.send('stopGame',()=>{});
+ assert.equal(last(resumed.socket.id,'lobby').phase,'lobby');
+ assert.equal(last(resumed.socket.id,'state').hand.length,0);
+});
+
+test('bandwidth: teacher retains private game state in two-person test mode',()=>{
+ const h=harness(),{host,room,students}=h.create(1,{test:true});host.send('start');
+ const latest=(socket,event)=>h.emissions.findLast(e=>e.target===socket&&e.event===event)?.data;
+ assert.equal(latest(host.socket.id,'state').hand.length,10);
+ assert.equal(latest(students[0].s.socket.id,'state').hand.length,10);
+ const card=room.games[0].hands[room.host][0];h.emissions.length=0;
+ host.send('submit',card);
+ assert.equal(latest(host.socket.id,'state').submitted,true);
+ assert.equal(latest(students[0].s.socket.id,'state').submitted,false);
+});
+
+
+test('bandwidth: cache media for repeat renders but always refresh HTML',()=>{
+ const h=harness();
+ for(const path of ['/public/cow1.webp','/public/cow7.webp','/public/moo55.mp3.mp3'])assert.equal(h.cacheControl(path),'public, max-age=86400');
+ assert.equal(h.cacheControl('/public/index.html'),'no-store');
 });
