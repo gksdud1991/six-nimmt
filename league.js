@@ -1,6 +1,6 @@
 import { randomInt } from 'node:crypto';
 export const initialTeamCount=n=>Math.ceil(n/5);
-export const tierNames={qualifier:'예선',upper:'상위 리그',lower:'하위 리그',gold:'골드 리그',silver:'실버 리그',bronze:'브론즈 리그'};
+export const tierNames={qualifier:'예선',upper:'챔피언 리그',lower:'챌린저 리그',gold:'골드 리그',silver:'실버 리그',bronze:'브론즈 리그'};
 export const stageNames={1:'1차 경기 · 예선',2:'2차 경기 · 순위별 리그',3:'3차 경기 · 최종 리그'};
 export function shuffleLeague(items){
  const a=[...items];for(let i=a.length-1;i>0;i--){const j=randomInt(i+1);[a[i],a[j]]=[a[j],a[i]]}return a;

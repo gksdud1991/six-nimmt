@@ -65,6 +65,7 @@ test('19 students produce exactly the requested group sizes and the two promotio
  const h=harness(),{host,room}=h.create(19);host.send('start');
  assert.deepEqual(countGroups(room).sort((a,b)=>a-b),[4,5,5,5]);
  complete(h,room);assert.deepEqual(countGroups(room).sort((a,b)=>a-b),[4,4,5,6]);assert.deepEqual([...room.teamMeta.map(t=>t.tier)],['upper','upper','lower','lower']);
+ assert.deepEqual([...room.teamMeta.map(t=>t.label)],['챔피언 리그 1팀','챔피언 리그 2팀','챌린저 리그 1팀','챌린저 리그 2팀']);
  host.send('start');complete(h,room);
  assert.deepEqual(countGroups(room).sort((a,b)=>a-b),[4,4,4,7]);assert.deepEqual([...room.teamMeta.map(t=>t.tier)],['gold','silver','silver','bronze']);
  host.send('start');complete(h,room);assert.equal(room.phase,'done');
@@ -90,11 +91,11 @@ test('client renders mode selection, new groups, stage controls and waiting resu
  const source=script.split('let personalLobby=false;')[0];
  const context={document:{getElementById:()=>({})},location:{origin:'https://example.test',search:''},URLSearchParams,encodeURIComponent};
  vm.runInNewContext(source+'\nglobalThis.views={enter,hostLobby,leagueHost,leagueWaiting,teamResults,set:(l,u,g)=>{lobby=l;user=u;game=g}};',context);
- const v=context.views,L={format:'league',stage:2,phase:'intermission',code:'123456',host:'h',mode:'66',test:false,teamCount:1,leaguePlanCount:4,teamMeta:[{tier:'upper',label:'상위 리그 1팀'}],teams:[],players:[{id:'h',name:'교사',team:-1,connected:true},{id:'s',name:'학생',team:0,connected:true,score:0}],previous:[{label:'1팀',standings:[{id:'s',rank:2,score:4,tied:false}]}]};
+ const v=context.views,L={format:'league',stage:2,phase:'intermission',code:'123456',host:'h',mode:'66',test:false,teamCount:1,leaguePlanCount:4,teamMeta:[{tier:'upper',label:'챔피언 리그 1팀'}],teams:[],players:[{id:'h',name:'교사',team:-1,connected:true},{id:'s',name:'학생',team:0,connected:true,score:0}],previous:[{label:'1팀',standings:[{id:'s',rank:2,score:4,tied:false}]}]};
  assert.match(v.enter(),/리그 모드/);
  v.set({...L,phase:'lobby',stage:1},{pid:'h'},null);assert.match(v.hostLobby(),/경기 모드/);
- v.set(L,{pid:'h'},null);assert.match(v.leagueHost(),/2차 경기 시작/);assert.match(v.leagueHost(),/상위 리그 1팀/);
- v.set(L,{pid:'s'},null);assert.match(v.leagueWaiting(),/직전 경기: 1팀 · 2등/);assert.match(v.leagueWaiting(),/교사가 다음 경기를 시작할 때까지/);
+ v.set(L,{pid:'h'},null);assert.match(v.leagueHost(),/2차 경기 시작/);assert.match(v.leagueHost(),/챔피언 리그 1팀/);
+ v.set(L,{pid:'s'},null);assert.match(v.leagueWaiting(),/챔피언 리그 1팀/);assert.match(v.leagueWaiting(),/직전 경기: 1팀 · 2등/);assert.match(v.leagueWaiting(),/교사가 다음 경기를 시작할 때까지/);
  v.set({...L,phase:'choose'},{pid:'s'},{team:0,standings:[{id:'s',rank:1,name:'학생',score:0,tied:true}],players:[]});assert.match(v.teamResults(),/다른 팀의 경기 종료/);assert.match(v.teamResults(),/동점은/);
 });
 test('QR room links show only the student form, bind join, and do not resume unrelated sessions',()=>{
